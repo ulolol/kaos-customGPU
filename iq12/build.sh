@@ -70,6 +70,7 @@ git apply "$REPO_ROOT/patches/common/tu-vauzi-mutable-ubwc.patch"
 git apply --check "$REPO_ROOT/patches/a6xx/0002-kgsl-context-recovery.patch"
 git apply "$REPO_ROOT/patches/a6xx/0002-kgsl-context-recovery.patch"
 python3 -B "$DEVICE_DIR/patches/apply_iqoo12_patches.py"
+python3 -B "$REPO_ROOT/patches/kaos/apply_kaos_perf.py" --target iq12
 python3 -m py_compile src/freedreno/common/freedreno_devices.py
 
 mkdir -p "$WORKDIR/bin"

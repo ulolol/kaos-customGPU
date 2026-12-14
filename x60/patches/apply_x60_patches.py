@@ -24,64 +24,7 @@ def edit_exact(path, old, new, what, required=True):
     print(f"  {path}: {what} applied")
 
 
-# 1. Add opt-in TU_KGSL_PWR_HINT=1 (sets KGSL_CONTEXT_PWR_CONSTRAINT before CREATE + SETPROPERTY after)
-kgsl_cc = "src/freedreno/vulkan/tu_knl_kgsl.cc"
-edit_exact(
-    kgsl_cc,
-    "static int\n"
-    "kgsl_context_create(struct tu_device *dev, uint32_t *context_id)\n"
-    "{\n"
-    "   struct kgsl_drawctxt_create req = {\n"
-    "      .flags = KGSL_CONTEXT_SAVE_GMEM |\n"
-    "              KGSL_CONTEXT_NO_GMEM_ALLOC |\n"
-    "              KGSL_CONTEXT_PREAMBLE,\n"
-    "   };\n\n"
-    "   int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);\n"
-    "   if (ret)\n"
-    "      return ret;\n\n"
-    "   *context_id = req.drawctxt_id;\n\n"
-    "   return 0;\n"
-    "}",
-    "static int\n"
-    "kgsl_context_create(struct tu_device *dev, uint32_t *context_id)\n"
-    "{\n"
-    "   const bool pwr_hint = debug_get_bool_option(\"TU_KGSL_PWR_HINT\", false);\n"
-    "   struct kgsl_drawctxt_create req = {\n"
-    "      .flags = KGSL_CONTEXT_SAVE_GMEM |\n"
-    "              KGSL_CONTEXT_NO_GMEM_ALLOC |\n"
-    "              KGSL_CONTEXT_PREAMBLE |\n"
-    "              (pwr_hint ? KGSL_CONTEXT_PWR_CONSTRAINT : 0),\n"
-    "   };\n\n"
-    "   int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);\n"
-    "   if (ret)\n"
-    "      return ret;\n\n"
-    "   *context_id = req.drawctxt_id;\n\n"
-    "   if (pwr_hint) {\n"
-    "      struct kgsl_device_constraint_pwrlevel pwrlevel = {\n"
-    "         .level = KGSL_CONSTRAINT_PWR_MAX,\n"
-    "      };\n"
-    "      struct kgsl_device_constraint constraint = {\n"
-    "         .type = KGSL_CONSTRAINT_PWRLEVEL,\n"
-    "         .context_id = req.drawctxt_id,\n"
-    "         .data = &pwrlevel,\n"
-    "         .size = sizeof(pwrlevel),\n"
-    "      };\n"
-    "      struct kgsl_device_getproperty prop = {\n"
-    "         .type = KGSL_PROP_PWR_CONSTRAINT,\n"
-    "         .value = &constraint,\n"
-    "         .sizebytes = sizeof(constraint),\n"
-    "      };\n"
-    "      if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_SETPROPERTY, &prop) == 0)\n"
-    "         mesa_logi(\"kaos-customgpu-x60: TU_KGSL_PWR_HINT enabled for ctx %u\", req.drawctxt_id);\n"
-    "      else\n"
-    "         mesa_loge(\"kaos-customgpu-x60: TU_KGSL_PWR_HINT SETPROPERTY failed ctx=%u errno=%d\", req.drawctxt_id, errno);\n"
-    "   }\n\n"
-    "   return 0;\n"
-    "}",
-    "opt-in TU_KGSL_PWR_HINT support",
-)
-
-# 2. Identify fork in VkPhysicalDeviceDriverProperties::driverInfo and enable QTI UBWC hint on A6XX
+# 1. Identify fork in VkPhysicalDeviceDriverProperties::driverInfo and enable QTI UBWC hint on A6XX
 tu_device_cc = "src/freedreno/vulkan/tu_device.cc"
 edit_exact(
     tu_device_cc,

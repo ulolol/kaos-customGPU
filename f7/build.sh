@@ -90,6 +90,7 @@ python3 -B "$REPO_ROOT/patches/a8xx/a8xx_resolve_cr_cntl.py"
 python3 -B "$REPO_ROOT/patches/a8xx/a8xx_lrz_color_mask.py"
 
 python3 -B "$DEVICE_DIR/patches/apply_f7_patches.py"
+python3 -B "$REPO_ROOT/patches/kaos/apply_kaos_perf.py" --target f7
 python3 -m py_compile src/freedreno/common/freedreno_devices.py
 grep -Fq '0x44030000' src/freedreno/common/freedreno_devices.py
 

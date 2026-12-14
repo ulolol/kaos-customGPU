@@ -81,6 +81,7 @@ if git apply --check "$REPO_ROOT/patches/a7xx/0003-re-engine-a6xx-a7xx-gen1.patc
 fi
 
 python3 -B "$DEVICE_DIR/patches/apply_x60_patches.py"
+python3 -B "$REPO_ROOT/patches/kaos/apply_kaos_perf.py" --target x60
 python3 -m py_compile src/freedreno/common/freedreno_devices.py
 
 mkdir -p "$WORKDIR/bin"
