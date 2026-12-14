@@ -80,4 +80,8 @@ Build, calibrate, benchmark, and verify a device-specific custom Mesa Turnip Vul
 ---
 
 ## Progress
-- **Status**: Complete and verified on physical Poco F7 (`73ccb990`). Ready for Git commit on `main`.
+- **2026-12-14 (Monorepo & Shared Perf Stack Update)**:
+  - Consolidated under `kaos-customgpu/f7/` and wired shared `../patches/kaos/apply_kaos_perf.py --target f7` into `f7/build.sh` (deduplicating `TU_KGSL_PWR_HINT` from `f7/patches/apply_f7_patches.py`).
+  - Disassembled Poco F7 `msm_kgsl.ko::kgsl_ioctl_gpu_command` (`0x81850`) confirming the identical `cmp w8, #0x7d0` (`KGSL_MAX_NUMIBS = 2000`) `-EINVAL` limit; `apply_kaos_perf.py` now chunks submits `> 1024` IBs, adds SELinux-safe `<carrier>/lib/arm64/kaosgfx_tuning.conf` runtime tuning, and auto-enables Android on-disk shader cache.
+  - Rebuilt `dist/kaos-customgpu-f7.zip` (`2.6M`) cleanly via `./build_all.sh f7 x60` with verified `DT_NEEDED`, `kaosgfx_tuning.conf`, `TU_KGSL_PWR_HINT`, and KGSL IB chunking symbols.
+- **Status**: Complete, verified, and pushed to `origin/main`.

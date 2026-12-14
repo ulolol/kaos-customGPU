@@ -31,7 +31,10 @@ All Poco F7 calibration patches live in [`patches/apply_f7_patches.py`](patches/
 - **Vulkan Android `NV21` / `YUV420` External Format Mapping (`src/vulkan/runtime/vk_android.c`)**: Maps `DRM_FORMAT_YUV420` to `VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM` and `DRM_FORMAT_NV21` (Poco F7's native `hal_format=0x23` layout) to `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM` with R↔B `samplerYcbcrConversionComponents` swizzle.
 - **QTI UBWC Swapchain Usage (`0x10000300`)**: Advertises `0x10000000` alongside `add_ubwc_swapchain_usage.py` + `tu-vauzi-mutable-ubwc.patch`, matching stock `vulkan.adreno.so`.
 - **Full `a8xx-patched` Feature & Errata Stack**: Includes `VK_EXT_mesh_shader` compute emulation, half-wave subgroup support, A8XX cube-map sanitization, bindless descriptor invalidation, virtual CS fetch, Gen8 IR3 profiles, LRZ color mask, `RB_RESOLVE_CR_CNTL`, and KGSL context recovery.
-- **Opt-In KGSL Power Hint (`TU_KGSL_PWR_HINT=1`)**: Sets `KGSL_CONTEXT_PWR_CONSTRAINT` (`0x800`) during `IOCTL_KGSL_DRAWCTXT_CREATE` and commits `KGSL_CONSTRAINT_PWR_MAX` via `IOCTL_KGSL_SETPROPERTY` (`KGSL_PROP_PWR_CONSTRAINT`), verified against `/vendor_dlkm/lib/modules/msm_kgsl.ko`.
+- **Shared Performance, Shader Cache & KGSL IB Chunking Stack ([`../patches/kaos/apply_kaos_perf.py`](../patches/kaos/apply_kaos_perf.py))**:
+  - **KGSL Large-Submit IB Chunking**: Chunks `IOCTL_KGSL_GPU_COMMAND` submits `> 1024` IBs into sequential in-order submissions, staying under `msm_kgsl.ko`'s verified `KGSL_MAX_NUMIBS = 2000` (`0x7d0` @ `0x81850`) `-EINVAL` limit.
+  - **Auto Android On-Disk Shader Cache**: Persists Turnip shader pipelines in `/data/user/<user_id>/<pkg>/cache/mesa_shader_cache/` for app UIDs `>= 10000`.
+  - **SELinux-Safe Per-App Runtime Tuning (`kaos_tuning.c`)**: Reads `env` → `<carrier>/lib/arm64/kaosgfx_tuning.conf` (via `dladdr()`) → `/sdcard/Android/data/<pkg>/files/kaosgfx/` → built-in profiles, supporting runtime `pwr_hint` (`KGSL_CONTEXT_PWR_CONSTRAINT` + `KGSL_CONSTRAINT_PWR_MAX`), concurrent binning, icache miss, disk cache, cached-coherent, subgroup 64, and device-local-only toggles.
 - **NDK r29 Compatibility**: Fixes `buffer_handle_t` casts and removes `-Werror=gnu-empty-initializer` for clean Clang 19+ builds.
 
 ---
@@ -71,10 +74,10 @@ Output package: `dist/kaos-customgpu-f7.zip` (`libvulkan_freedreno.so` + `meta.j
 1. Push `dist/kaos-customgpu-f7.zip` to `/sdcard/Download/KaosGFX/kaos-customgpu-f7.zip` or import it in KaosGFX.
 2. KaosGFX automatically recognizes `kaos-customgpu-f7` as compatible with **Adreno 825** (`AdrenoGen.A8XX`).
 3. On no-VNDK Android 15/16 AOSP ROMs (`ro.vndk.version=""`), ensure KaosGFX includes `/system/etc/llndk.libraries.txt` exclusion handling and `libmapperutils.so` / `libdmabufheap.so` staging when running Root Mode with ANGLE OFF.
-4. For benchmark or heavy GPU workloads where devfreq stays idle, set `TU_KGSL_PWR_HINT=1` in the driver environment to enable `KGSL_CONSTRAINT_PWR_MAX`.
+4. Configure per-app options (Max GPU Clocks / KGSL Power Hint, On-Disk Shader Cache, Concurrent Binning, etc.) directly in KaosGFX's **Turnip Performance & Compatibility** panel (written to `<carrier>/lib/arm64/kaosgfx_tuning.conf`), or override via env vars such as `TU_KGSL_PWR_HINT=1`.
 
 ## Subdirectory Structure
 
 - [`build.sh`](build.sh) — macOS & Linux NDK r29 cross-build script
-- [`patches/apply_f7_patches.py`](patches/apply_f7_patches.py) — Poco F7 Adreno 825 + QtiMapper5 YUV/NV21 + `TU_KGSL_PWR_HINT` + NDK r29 patches
+- [`patches/apply_f7_patches.py`](patches/apply_f7_patches.py) — Poco F7 Adreno 825 + QtiMapper5 YUV/NV21 + NDK r29 patches (shared runtime tuning, shader cache & KGSL IB chunking in [`../patches/kaos/apply_kaos_perf.py`](../patches/kaos/apply_kaos_perf.py))
 - [`AILog.md`](AILog.md) — Engineering forensics, benchmarks, issues & verification log
