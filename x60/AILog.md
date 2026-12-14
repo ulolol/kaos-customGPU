@@ -61,4 +61,7 @@ Build, calibrate, benchmark, and verify a device-specific custom Mesa Turnip Vul
 ---
 
 ## Progress
-- **Status**: Complete and verified on physical Vivo X60 (`9631538781000E2`). Ready for Git commit on `main`.
+- **2026-12-14 (Monorepo & Shared Perf Stack Update)**:
+  - Consolidated under `kaos-customgpu/x60/` and wired shared `../patches/kaos/apply_kaos_perf.py --target x60` into `x60/build.sh` (deduplicating `TU_KGSL_PWR_HINT` from `x60/patches/apply_x60_patches.py`), adding SELinux-safe `<carrier>/lib/arm64/kaosgfx_tuning.conf` runtime tuning, auto Android on-disk shader cache, and KGSL `> 1024` IB submit chunking.
+  - Rebuilt `dist/kaos-customgpu-x60.zip` (`2.5M`, Android 14 SDK 34) cleanly via `./build_all.sh f7 x60` with verified `DT_NEEDED`, `kaosgfx_tuning.conf`, `TU_KGSL_PWR_HINT`, and KGSL IB chunking symbols.
+- **Status**: Complete, verified, and pushed to `origin/main`.

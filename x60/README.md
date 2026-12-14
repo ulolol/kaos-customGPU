@@ -31,7 +31,10 @@ All Vivo X60 patches are applied by [`build.sh`](build.sh):
   - Maps `DRM_FORMAT_YUV420` to `VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM` and `DRM_FORMAT_NV21` to `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM` with R↔B `samplerYcbcrConversionComponents` swizzle.
   - Enables `0x10000000` QTI UBWC AHB swapchain usage hint on `A6XX`, matching stock `vulkan.adreno.so`.
 - **A6xx Stability & Compatibility Stack**: Includes `0001-tu-a6xx-disable-d32s8-lrz-fast-clear.patch`, `0002-kgsl-context-recovery.patch`, `tu-vauzi-mutable-ubwc.patch`, and `0003-re-engine-a6xx-a7xx-gen1.patch`.
-- **Opt-In KGSL Power Hint (`TU_KGSL_PWR_HINT=1`)**: Sets `KGSL_CONTEXT_PWR_CONSTRAINT` + `KGSL_PROP_PWR_CONSTRAINT` (`KGSL_CONSTRAINT_PWR_MAX`), locking Adreno 650 at `670 MHz`.
+- **Shared Performance, Shader Cache & KGSL IB Chunking Stack ([`../patches/kaos/apply_kaos_perf.py`](../patches/kaos/apply_kaos_perf.py))**:
+  - **KGSL Large-Submit IB Chunking**: Automatically chunks `IOCTL_KGSL_GPU_COMMAND` submits `> 1024` IBs into sequential in-order submissions to avoid KGSL `KGSL_MAX_NUMIBS` `-EINVAL` → `VK_ERROR_DEVICE_LOST` aborts.
+  - **Auto Android On-Disk Shader Cache**: Persists Turnip shader pipelines in `/data/user/<user_id>/<pkg>/cache/mesa_shader_cache/` for app UIDs `>= 10000`.
+  - **SELinux-Safe Per-App Runtime Tuning (`kaos_tuning.c`)**: Reads `env` → `<carrier>/lib/arm64/kaosgfx_tuning.conf` (via `dladdr()`) → `/sdcard/Android/data/<pkg>/files/kaosgfx/` → built-in profiles, supporting runtime `pwr_hint` (`KGSL_CONTEXT_PWR_CONSTRAINT` + `KGSL_CONSTRAINT_PWR_MAX` locking Adreno 650 at `670 MHz`), disk cache, cached-coherent, subgroup 64, and device-local-only toggles.
 - **Android 14 Target (`SDK 34`) + NDK r29 Fixes**: Built cleanly with `aarch64-linux-android34-clang` and `-Dplatform-sdk-version=34`.
 
 ---
@@ -72,12 +75,12 @@ Output package: `dist/kaos-customgpu-x60.zip` (`libvulkan_freedreno.so` + `meta.
 1. Push `dist/kaos-customgpu-x60.zip` to `/sdcard/Download/KaosGFX/kaos-customgpu-x60.zip` or import it in KaosGFX.
 2. KaosGFX automatically recognizes `kaos-customgpu-x60` as explicit for **Adreno 650** (`AdrenoGen.A6XX`).
 3. Apply to any game via KaosGFX Root Mode (`Ka0SRooT`, native Adreno GLES automatically used since ANGLE is absent on Vivo X60).
-4. Optional max-clock lock: set `TU_KGSL_PWR_HINT=1` in the driver environment for workloads limited by devfreq ramp-up.
+4. Configure per-app options (Max GPU Clocks / KGSL Power Hint, On-Disk Shader Cache, etc.) directly in KaosGFX's **Turnip Performance & Compatibility** panel (written to `<carrier>/lib/arm64/kaosgfx_tuning.conf`), or override via env vars such as `TU_KGSL_PWR_HINT=1`.
 
 ## Subdirectory Structure
 
 - [`build.sh`](build.sh) — macOS & Linux NDK r29 cross-build script (Android 14 / SDK 34)
 - [`patches/add_qtigralloc4_backend.py`](patches/add_qtigralloc4_backend.py) — Installs the direct QTI Gralloc 4 backend into Mesa
 - [`patches/qtigralloc/u_gralloc_qtigralloc.c`](patches/qtigralloc/u_gralloc_qtigralloc.c) — Direct SM8250 QTI Gralloc 4 backend (23-int handle + `NV21`)
-- [`patches/apply_x60_patches.py`](patches/apply_x60_patches.py) — Adreno 650 UBWC + `NV21`/`YUV420` + `TU_KGSL_PWR_HINT` + NDK r29 patches
+- [`patches/apply_x60_patches.py`](patches/apply_x60_patches.py) — Adreno 650 UBWC + `NV21`/`YUV420` + NDK r29 patches (shared runtime tuning, shader cache & KGSL IB chunking in [`../patches/kaos/apply_kaos_perf.py`](../patches/kaos/apply_kaos_perf.py))
 - [`AILog.md`](AILog.md) — Engineering forensics, benchmarks, issues & verification log
