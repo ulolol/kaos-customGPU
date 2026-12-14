@@ -12,16 +12,22 @@ per-app tuning layer across iq12 (A750), f7 (A825), and x60 (A650):
             kaosgfx_driver_config.json (Shizuku/Patch Mode)
          -> Built-in per-package benchmark/app profiles
          -> Android defaults (auto on-disk shader cache for app UIDs >= 10000).
-  2. src/util/disk_cache_os.c
-     - Enables on-disk shader cache by default for normal Android apps
-       (/data/user/<user_id>/<pkg>/cache) unless explicitly disabled.
-  3. src/freedreno/vulkan/tu_knl_kgsl.cc
-     - Wires kaos_tuning_get()->pwr_hint into kgsl_context_create()
-       (KGSL_CONTEXT_PWR_CONSTRAINT + KGSL_PROP_PWR_CONSTRAINT MAX).
-  4. src/freedreno/vulkan/tu_device.cc
+  2. src/util/os_misc.c
+     - Skips SELinux-denied "vendor." Android sysprop lookups for untrusted app
+       UIDs (>= 10000), eliminating per-shader-compile Bionic property denials.
+  3. src/util/disk_cache_os.c, disk_cache.c, mesa_cache_db_multipart.c
+     - Enables compact LRU-evicted DISK_CACHE_DATABASE (8 parts) by default on
+       Android inside /data/user/<user_id>/<pkg>/cache unless explicitly disabled.
+  4. src/freedreno/vulkan/tu_queue.h & tu_knl_kgsl.cc
+     - Wires lazy KGSL_CONTEXT_PWR_CONSTRAINT + KGSL_CONSTRAINT_PWR_MAX (applied
+       on first non-empty GPU submit so compile/probe contexts don't pre-heat).
+     - Chunks IOCTL_KGSL_GPU_COMMAND submits > 1024 IBs (under kernel
+       KGSL_MAX_NUMIBS = 2000 limit).
+  5. src/freedreno/vulkan/tu_device.cc
      - Applies kaos_tuning_get() drirc overrides (concurrent binning,
        independent icache miss, cached-coherent memory type replacement,
-       subgroup size 64 restriction, device-local-only memory type, autotune)
+       subgroup size 64 restriction, device-local-only memory type,
+       disable conservative LRZ, disable conservative FDM binning, autotune)
        before TU_DEBUG overrides.
 """
 import argparse
@@ -55,6 +61,8 @@ struct kaos_tuning {
    int cached_coherent;   /* -1 = drirc default, 0 = off, 1 = on */
    int restrict_sg64;     /* -1 = drirc default, 0 = off, 1 = on */
    int device_local_only; /* -1 = drirc default, 0 = off, 1 = on */
+   int no_cons_lrz;       /* -1 = drirc default, 0 = off, 1 = on */
+   int no_cons_fdm;       /* -1 = drirc default, 0 = off, 1 = on */
    int disk_cache;        /*  0 = off, 1 = on */
    char autotune[32];     /* "" = drirc default */
 };
@@ -177,6 +185,10 @@ apply_kv_pair(struct kaos_tuning *kt, const char *key, const char *val)
       kt->restrict_sg64 = b ? 1 : 0;
    }} else if (strcmp(key, "device_local_only") == 0 && parse_bool_token(val, &b)) {{
       kt->device_local_only = b ? 1 : 0;
+   }} else if (strcmp(key, "no_cons_lrz") == 0 && parse_bool_token(val, &b)) {{
+      kt->no_cons_lrz = b ? 1 : 0;
+   }} else if (strcmp(key, "no_cons_fdm") == 0 && parse_bool_token(val, &b)) {{
+      kt->no_cons_fdm = b ? 1 : 0;
    }} else if (strcmp(key, "disk_cache") == 0 && parse_bool_token(val, &b)) {{
       kt->disk_cache = b ? 1 : 0;
    }} else if (strcmp(key, "autotune") == 0 && val[0]) {{
@@ -264,6 +276,32 @@ json_scan_bool(const char *buf, const char *key, bool *out)
 }}
 
 static bool
+json_scan_string(const char *buf, const char *key, char *out, size_t out_len)
+{{
+   const char *hit = strstr(buf, key);
+   if (!hit)
+      return false;
+   const char *p = strchr(hit + strlen(key), ':');
+   if (!p)
+      return false;
+   p++;
+   while (*p == ' ' || *p == '\\t' || *p == '\\r' || *p == '\\n')
+      p++;
+   if (*p != '"')
+      return false;
+   p++;
+   const char *end = strchr(p, '"');
+   if (!end)
+      return false;
+   size_t len = (size_t)(end - p);
+   if (len == 0 || len >= out_len)
+      return false;
+   memcpy(out, p, len);
+   out[len] = '\\0';
+   return true;
+}}
+
+static bool
 parse_sdcard_json(const char *path, struct kaos_tuning *kt)
 {{
    FILE *f = fopen(path, "r");
@@ -278,12 +316,19 @@ parse_sdcard_json(const char *path, struct kaos_tuning *kt)
 
    bool b = false;
    bool any = false;
+   char strv[32];
    if (json_scan_bool(buf, "\\"pwrHint\\"", &b)) {{ kt->pwr_hint = b; any = true; }}
    if (json_scan_bool(buf, "\\"concurrentBinning\\"", &b)) {{ kt->force_cb = b ? 1 : 0; any = true; }}
    if (json_scan_bool(buf, "\\"shaderDiskCache\\"", &b)) {{ kt->disk_cache = b ? 1 : 0; any = true; }}
    if (json_scan_bool(buf, "\\"cachedCoherent\\"", &b)) {{ kt->cached_coherent = b ? 1 : 0; any = true; }}
    if (json_scan_bool(buf, "\\"restrictSubgroup64\\"", &b)) {{ kt->restrict_sg64 = b ? 1 : 0; any = true; }}
    if (json_scan_bool(buf, "\\"deviceLocalOnly\\"", &b)) {{ kt->device_local_only = b ? 1 : 0; any = true; }}
+   if (json_scan_bool(buf, "\\"disableConservativeLrz\\"", &b)) {{ kt->no_cons_lrz = b ? 1 : 0; any = true; }}
+   if (json_scan_bool(buf, "\\"disableConservativeFdm\\"", &b)) {{ kt->no_cons_fdm = b ? 1 : 0; any = true; }}
+   if (json_scan_string(buf, "\\"autotuneAlgo\\"", strv, sizeof(strv))) {{
+      apply_kv_pair(kt, "autotune", strv);
+      any = true;
+   }}
    if (any)
       snprintf(kt->source, sizeof(kt->source), "sdcard-json");
    return any;
@@ -327,6 +372,10 @@ apply_env_overrides(struct kaos_tuning *kt)
    if (v && parse_bool_token(v, &b)) {{ kt->restrict_sg64 = b ? 1 : 0; touched = true; }}
    v = getenv("KAOS_DEVICE_LOCAL_ONLY");
    if (v && parse_bool_token(v, &b)) {{ kt->device_local_only = b ? 1 : 0; touched = true; }}
+   v = getenv("KAOS_NO_CONS_LRZ");
+   if (v && parse_bool_token(v, &b)) {{ kt->no_cons_lrz = b ? 1 : 0; touched = true; }}
+   v = getenv("KAOS_NO_CONS_FDM");
+   if (v && parse_bool_token(v, &b)) {{ kt->no_cons_fdm = b ? 1 : 0; touched = true; }}
    v = getenv("KAOS_AUTOTUNE");
    if (v && v[0]) {{
       snprintf(kt->autotune, sizeof(kt->autotune), "%s", v);
@@ -347,6 +396,8 @@ kaos_tuning_init(void)
    kt->cached_coherent = -1;
    kt->restrict_sg64 = -1;
    kt->device_local_only = -1;
+   kt->no_cons_lrz = -1;
+   kt->no_cons_fdm = -1;
    kt->disk_cache = (getuid() >= 10000) ? 1 : 0;
    snprintf(kt->source, sizeof(kt->source), "default");
 
@@ -384,11 +435,12 @@ kaos_tuning_init(void)
    /* 4. Explicit environment variables always win */
    apply_env_overrides(kt);
 
-   mesa_logi("kaos-customgpu-%s: pkg=%s cfg=%s pwr_hint=%d cb=%d icache=%d cache=%d cached_coh=%d sg64=%d devlocal=%d",
+   mesa_logi("kaos-customgpu-%s: pkg=%s cfg=%s pwr_hint=%d cb=%d icache=%d cache=%d cached_coh=%d sg64=%d devlocal=%d no_lrz=%d no_fdm=%d autotune=%s",
              kt->target, kt->pkg, kt->source,
              kt->pwr_hint ? 1 : 0, kt->force_cb, kt->icache_miss,
              kt->disk_cache, kt->cached_coherent, kt->restrict_sg64,
-             kt->device_local_only);
+             kt->device_local_only, kt->no_cons_lrz, kt->no_cons_fdm,
+             kt->autotune[0] ? kt->autotune : "default");
 }}
 
 const struct kaos_tuning *
@@ -535,7 +587,62 @@ def main() -> None:
         "enable Android on-disk shader cache by default for app UIDs via kaos_tuning",
     )
 
-    # 3. Wire KGSL_CONTEXT_PWR_CONSTRAINT + KGSL_CONSTRAINT_PWR_MAX into tu_knl_kgsl.cc
+    # 2b. Skip SELinux-denied "vendor." Android sysprop lookups for untrusted apps
+    #     (getuid() >= 10000), eliminating per-shader-compile Bionic property denials.
+    edit_exact(
+        "src/util/os_misc.c",
+        "   for (int i = 0; i < ARRAY_SIZE(prefices); i++) {\n"
+        "      strlcpy(full_key, prefices[i], PROP_NAME_MAX);\n"
+        "      strlcat(full_key, key, PROP_NAME_MAX);\n"
+        "      len = __system_property_get(full_key, os_android_option_value);\n"
+        "      if (len > 0)\n"
+        "         return os_android_option_value;\n"
+        "   }",
+        "   const bool is_untrusted_app = (getuid() >= 10000);\n"
+        "   for (int i = 0; i < ARRAY_SIZE(prefices); i++) {\n"
+        "      if (is_untrusted_app && strcmp(prefices[i], \"vendor.\") == 0)\n"
+        "         continue;\n"
+        "      strlcpy(full_key, prefices[i], PROP_NAME_MAX);\n"
+        "      strlcat(full_key, key, PROP_NAME_MAX);\n"
+        "      len = __system_property_get(full_key, os_android_option_value);\n"
+        "      if (len > 0)\n"
+        "         return os_android_option_value;\n"
+        "   }",
+        "skip SELinux-denied vendor.* sysprop lookups for untrusted Android apps",
+    )
+
+    # 2c. Default Android on-disk shader cache to compact LRU-evicted
+    #     DISK_CACHE_DATABASE (8 parts) instead of 256-bucket multi-file cache.
+    edit_exact(
+        "src/util/disk_cache.c",
+        "   if (debug_get_bool_option(\"MESA_DISK_CACHE_SINGLE_FILE\", false)) {\n"
+        "      cache_type = DISK_CACHE_SINGLE_FILE;\n"
+        "   } else if (debug_get_bool_option(\"MESA_DISK_CACHE_DATABASE\", false)) {\n"
+        "      cache_type = DISK_CACHE_DATABASE;",
+        "   if (debug_get_bool_option(\"MESA_DISK_CACHE_SINGLE_FILE\", false)) {\n"
+        "      cache_type = DISK_CACHE_SINGLE_FILE;\n"
+        "   } else if (debug_get_bool_option(\"MESA_DISK_CACHE_DATABASE\", DETECT_OS_ANDROID ? true : false)) {\n"
+        "      cache_type = DISK_CACHE_DATABASE;",
+        "default Android disk cache to compact LRU-evicted DISK_CACHE_DATABASE",
+    )
+    edit_exact(
+        "src/util/mesa_cache_db_multipart.c",
+        "   db->num_parts = debug_get_num_option(\"MESA_DISK_CACHE_DATABASE_NUM_PARTS\", 50);",
+        "   db->num_parts = debug_get_num_option(\"MESA_DISK_CACHE_DATABASE_NUM_PARTS\", DETECT_OS_ANDROID ? 8 : 50);",
+        "use 8 compact DB parts on Android instead of 50",
+    )
+
+    # 3. Wire lazy KGSL_CONTEXT_PWR_CONSTRAINT + KGSL_CONSTRAINT_PWR_MAX into
+    #    tu_queue.h & tu_knl_kgsl.cc (context flag set at create time as required
+    #    by msm_kgsl.ko, SETPROPERTY applied lazily on first real GPU submit so
+    #    enumeration/shader-compile contexts never pre-heat the SoC).
+    edit_exact(
+        "src/freedreno/vulkan/tu_queue.h",
+        "   uint32_t kgsl_context_index;\n",
+        "   uint32_t kgsl_context_index;\n   uint32_t kgsl_pwr_applied_ctx;\n",
+        "track per-queue applied KGSL power constraint context ID",
+    )
+
     kgsl_cc = "src/freedreno/vulkan/tu_knl_kgsl.cc"
     edit_exact(
         kgsl_cc,
@@ -559,6 +666,28 @@ def main() -> None:
         "   *context_id = req.drawctxt_id;\n\n"
         "   return 0;\n"
         "}",
+        "static void\n"
+        "kgsl_apply_pwr_constraint(struct tu_device *dev, uint32_t context_id)\n"
+        "{\n"
+        "   struct kgsl_device_constraint_pwrlevel pwrlevel = {\n"
+        "      .level = KGSL_CONSTRAINT_PWR_MAX,\n"
+        "   };\n"
+        "   struct kgsl_device_constraint constraint = {\n"
+        "      .type = KGSL_CONSTRAINT_PWRLEVEL,\n"
+        "      .context_id = context_id,\n"
+        "      .data = &pwrlevel,\n"
+        "      .size = sizeof(pwrlevel),\n"
+        "   };\n"
+        "   struct kgsl_device_getproperty prop = {\n"
+        "      .type = KGSL_PROP_PWR_CONSTRAINT,\n"
+        "      .value = &constraint,\n"
+        "      .sizebytes = sizeof(constraint),\n"
+        "   };\n"
+        f"   if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_SETPROPERTY, &prop) == 0)\n"
+        f"      mesa_logi(\"kaos-customgpu-{target}: TU_KGSL_PWR_HINT enabled for ctx %u\", context_id);\n"
+        f"   else\n"
+        f"      mesa_loge(\"kaos-customgpu-{target}: TU_KGSL_PWR_HINT SETPROPERTY failed ctx=%u errno=%d\", context_id, errno);\n"
+        "}\n\n"
         "static int\n"
         "kgsl_context_create(struct tu_device *dev, uint32_t *context_id)\n"
         "{\n"
@@ -573,35 +702,14 @@ def main() -> None:
         "   if (ret)\n"
         "      return ret;\n\n"
         "   *context_id = req.drawctxt_id;\n\n"
-        "   if (pwr_hint) {\n"
-        "      struct kgsl_device_constraint_pwrlevel pwrlevel = {\n"
-        "         .level = KGSL_CONSTRAINT_PWR_MAX,\n"
-        "      };\n"
-        "      struct kgsl_device_constraint constraint = {\n"
-        "         .type = KGSL_CONSTRAINT_PWRLEVEL,\n"
-        "         .context_id = req.drawctxt_id,\n"
-        "         .data = &pwrlevel,\n"
-        "         .size = sizeof(pwrlevel),\n"
-        "      };\n"
-        "      struct kgsl_device_getproperty prop = {\n"
-        "         .type = KGSL_PROP_PWR_CONSTRAINT,\n"
-        "         .value = &constraint,\n"
-        "         .sizebytes = sizeof(constraint),\n"
-        "      };\n"
-        f"      if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_SETPROPERTY, &prop) == 0)\n"
-        f"         mesa_logi(\"kaos-customgpu-{target}: TU_KGSL_PWR_HINT enabled for ctx %u\", req.drawctxt_id);\n"
-        f"      else\n"
-        f"         mesa_loge(\"kaos-customgpu-{target}: TU_KGSL_PWR_HINT SETPROPERTY failed ctx=%u errno=%d\", req.drawctxt_id, errno);\n"
-        "   }\n\n"
         "   return 0;\n"
         "}",
-        f"kaos-customgpu-{target} runtime-configurable KGSL PWR_HINT",
+        f"kaos-customgpu-{target} lazy runtime-configurable KGSL PWR_HINT",
     )
 
     # 3b. Chunk large KGSL command-buffer lists (> 1024 IBs) to stay under
-    #     kernel kgsl_ioctl_gpu_command KGSL_MAX_NUMIBS (2000 / 0x7d0) limit.
-    #     Without this, apps submitting >2000 IBs in one vkQueueSubmit (e.g.
-    #     Geekbench 7 Fluid Simulation) hit -EINVAL -> VK_ERROR_DEVICE_LOST.
+    #     kernel kgsl_ioctl_gpu_command KGSL_MAX_NUMIBS (2000 / 0x7d0) limit,
+    #     and lazily commit KGSL_PROP_PWR_CONSTRAINT on first non-empty submit.
     edit_exact(
         kgsl_cc,
         "   if (submit->bind_cmds.size == 0) {\n"
@@ -661,6 +769,11 @@ def main() -> None:
         "      const uint32_t total_cmds =\n"
         "         util_dynarray_num_elements(&submit->commands,\n"
         "                                    struct kgsl_command_object);\n"
+        "      if (total_cmds > 0 && kaos_tuning_get()->pwr_hint &&\n"
+        "          queue->kgsl_pwr_applied_ctx != queue->msm_queue_id) {\n"
+        "         kgsl_apply_pwr_constraint(queue->device, queue->msm_queue_id);\n"
+        "         queue->kgsl_pwr_applied_ctx = queue->msm_queue_id;\n"
+        "      }\n"
         "      const struct kgsl_command_object *all_cmds =\n"
         "         static_cast<const struct kgsl_command_object *>(submit->commands.data);\n"
         "      const uint32_t max_kgsl_cmds = 1024;\n"
@@ -699,6 +812,10 @@ def main() -> None:
         "             kgsl_replace_context(queue)) {\n"
         "            req.context_id = queue->msm_queue_id;\n"
         "            req.timestamp = 0;\n"
+        "            if (kaos_tuning_get()->pwr_hint) {\n"
+        "               kgsl_apply_pwr_constraint(queue->device, queue->msm_queue_id);\n"
+        "               queue->kgsl_pwr_applied_ctx = queue->msm_queue_id;\n"
+        "            }\n"
         "            ret = safe_ioctl(queue->device->physical_device->local_fd,\n"
         "                             IOCTL_KGSL_GPU_COMMAND, &req);\n"
         "            error = ret ? errno : 0;\n"
@@ -724,7 +841,7 @@ def main() -> None:
         "         offset += chunk;\n"
         "      } while (offset < total_cmds);\n"
         "   }",
-        "chunk KGSL GPU_COMMAND submits > 1024 IBs (under kernel KGSL_MAX_NUMIBS=2000)",
+        "chunk KGSL GPU_COMMAND submits > 1024 IBs and lazily commit KGSL PWR_HINT",
     )
 
     # 4. Apply kaos_tuning overrides in tu_init_dri_options() before TU_DEBUG overrides
@@ -751,6 +868,10 @@ def main() -> None:
         "      instance->drirc.misc.restrict_subgroup_size_64 = (kt->restrict_sg64 != 0);\n"
         "   if (kt->device_local_only >= 0)\n"
         "      instance->drirc.misc.expose_device_local_only_memory_type = (kt->device_local_only != 0);\n"
+        "   if (kt->no_cons_lrz >= 0)\n"
+        "      instance->drirc.misc.disable_conservative_lrz = (kt->no_cons_lrz != 0);\n"
+        "   if (kt->no_cons_fdm >= 0)\n"
+        "      instance->drirc.misc.disable_conservative_fdm_binning = (kt->no_cons_fdm != 0);\n"
         "   if (kt->autotune[0] != '\\0')\n"
         "      instance->drirc.perf.autotune_algo = const_cast<char *>(kt->autotune);\n\n"
         "   if (TU_DEBUG(NO_CONCURRENT_BINNING))",
