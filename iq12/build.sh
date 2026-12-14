@@ -92,6 +92,12 @@ cpp_ld = '$NDK_BIN/ld.lld'
 strip = '$NDK_BIN/llvm-strip'
 pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$NDK_BIN/pkg-config', '$(command -v pkg-config)']
 
+[built-in options]
+c_args = ['-O3', '-march=armv8.6-a+fp16+dotprod+rcpc+i8mm+bf16', '-mtune=cortex-x4', '-D__ANDROID__', '-Wno-error', '-Wno-gnu-empty-initializer', '-Wno-deprecated-declarations', '-Wno-incompatible-pointer-types-discards-qualifiers', '-Wno-incompatible-pointer-types']
+cpp_args = ['-O3', '-march=armv8.6-a+fp16+dotprod+rcpc+i8mm+bf16', '-mtune=cortex-x4', '-D__ANDROID__', '-Wno-error', '-Wno-gnu-empty-initializer', '-Wno-deprecated-declarations', '-Wno-incompatible-pointer-types-discards-qualifiers', '-Wno-incompatible-pointer-types']
+c_link_args = ['-fuse-ld=lld']
+cpp_link_args = ['-fuse-ld=lld']
+
 [host_machine]
 system = 'android'
 cpu_family = 'aarch64'
@@ -118,6 +124,10 @@ meson setup "$BUILD_DIR" \
     --prefix "$INSTALL_DIR" \
     --libdir lib \
     -Dbuildtype=release \
+    -Db_ndebug=true \
+    -Db_lto=true \
+    -Db_lto_mode=thin \
+    -Dallow-broken-lto=true \
     -Dstrip=true \
     -Dplatforms=android \
     -Dvideo-codecs= \
