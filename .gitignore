@@ -1,0 +1,9 @@
+turnip_workdir
+.venv
+dist/
+*/dist/
+__pycache__/
+*.pyc
+.DS_Store
+tools/kgsl_ahb_probe
+tools/vk_bench_verify
