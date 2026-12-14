@@ -20,7 +20,7 @@ Unified monorepo housing hardware-calibrated **Mesa Turnip (Freedreno)** Vulkan 
 |---|---|---|---|---|---|---|
 | **iQOO 12** (`A750`) | Stock Qualcomm `0762.36` | YES | PASS / PASS / PASS | `2541.7/s` (`231 MHz`) | `198.16` (`231 MHz`) | `0` |
 | **iQOO 12** (`A750`) | `kaos-customgpu-iq12` (Default) | **YES** | **PASS / PASS / PASS** | `2468.0/s` (`231 MHz`) | `199.46` (`231 MHz`) | **`0`** |
-| **iQOO 12** (`A750`) | **`kaos-customgpu-iq12` (`TU_KGSL_PWR_HINT=1`)** | **YES** | **PASS / PASS / PASS** | **`7366.1/s` (`903 MHz`)** | **`648.29` (`903 MHz`)** | **`0`** |
+| **iQOO 12** (`A750`) | **`kaos-customgpu-iq12` (`TU_KGSL_PWR_HINT=1`, `-O3`/LTO/ARMv8.6-A)** | **YES** | **PASS / PASS / PASS** | **`10314.4/s` (`903 MHz`)** | **`779.39` (`903 MHz`)** | **`0`** |
 | **Poco F7** (`A825`) | Stock Qualcomm `1.3.284` | YES | PASS / PASS / PASS | `3087.5/s` (`264 MHz`) | `217.09` (`264 MHz`) | `0` |
 | **Poco F7** (`A825`) | `kaos-customgpu-f7` (Default) | **YES** | **PASS / PASS / PASS** | `2851.1/s` (`264 MHz`) | `387.37` (`510 MHz`) | **`0`** |
 | **Poco F7** (`A825`) | **`kaos-customgpu-f7` (`TU_KGSL_PWR_HINT=1`)** | **YES** | **PASS / PASS / PASS** | **`7420.4/s` (`937 MHz`)** | **`822.94` (`937 MHz`)** | **`0`** |
@@ -61,11 +61,13 @@ All packages are written to `dist/`:
 Deploy any package to `/sdcard/Download/KaosGFX/` on the target device and select it in KaosGFX (`GpuSupportParser` automatically matches `kaos-customgpu-iq12` → Adreno 750, `kaos-customgpu-f7` → Adreno 825, `kaos-customgpu-x60` → Adreno 650).
 
 ### Runtime Performance & Compatibility Stack (`patches/kaos/apply_kaos_perf.py`)
-All three targets share an SELinux-safe runtime tuning and compatibility layer:
+All three targets are compiled with **`-O3`**, **`-Db_ndebug=true`** (strips hot-loop `assert()`), **Clang ThinLTO** (`-Db_lto=true -Db_lto_mode=thin`), and **hardware-verified SoC ISA tuning** (`-march=armv8.6-a+fp16+dotprod+rcpc+i8mm+bf16 -mtune=cortex-x4` on `iq12`/`f7` — without SVE, which Qualcomm disables in silicon — and `-march=armv8.2-a+fp16+dotprod+rcpc -mtune=cortex-a77` on `x60`), boosting CPU-side `vk_bench_verify` throughput on iQOO 12 at `903 MHz` by **+40.0% Gfx** (`7366 → 10314 pass/s`) and **+20.2% Compute** (`648 → 779 GFLOPS`). All targets share:
 - **KGSL Large-Submit IB Chunking (`tu_knl_kgsl.cc`)**: Automatically chunks `IOCTL_KGSL_GPU_COMMAND` batches exceeding `1024` IBs into sequential in-order submissions on the same KGSL context, preventing kernel `KGSL_MAX_NUMIBS` (`2000` / `0x7d0`) `-EINVAL` → `VK_ERROR_DEVICE_LOST` failures (fixing Geekbench 7 **Fluid Simulation** `0` → **`8328`**, lifting total Vulkan score from **`1970`** → **`4251` (+115.8%)** on iQOO 12).
-- **Auto Android On-Disk Shader Cache (`disk_cache_os.c`)**: Automatically enables Mesa's on-disk shader cache in each app's sandboxed `/data/user/<user_id>/<pkg>/cache/mesa_shader_cache/` (for normal app UIDs `>= 10000`), cutting 3DMark Steel Nomad Light warm initialization from **`21.64 s` → `17.38 s` (-20%)** and Geekbench 7 warm workload optimization by up to **60×**.
+- **Lazy KGSL Power Constraint (`tu_queue.h`, `tu_knl_kgsl.cc`)**: Sets `KGSL_CONTEXT_PWR_CONSTRAINT` at context creation but commits `KGSL_PROP_PWR_CONSTRAINT` (`PWR_MAX`) lazily on the first non-empty GPU submit so probe/shader-compile contexts never pre-heat the SoC.
+- **Compact LRU-Evicted On-Disk Shader Database (`disk_cache.c`, `disk_cache_os.c`, `mesa_cache_db_multipart.c`)**: Automatically enables Mesa's 8-part `DISK_CACHE_DATABASE` (`mesa_shader_cache_db/part0..part7`) in `/data/user/<user_id>/<pkg>/cache/` for normal app UIDs (`>= 10000`), replacing 256-bucket multi-file churn and cutting 3DMark warm init from **`21.64 s` → `17.38 s` (-20%)**.
+- **Zero `vendor.mesa.*` SELinux Property Spam (`os_misc.c`)**: Skips SELinux-denied `vendor.*` sysprop lookups for untrusted Android app UIDs (`>= 10000`), cutting per-shader-compile Bionic denials to **0**.
 - **SELinux-Safe Per-App Tuning (`kaos_tuning.c`)**: Resolves `/proc/self/cmdline` package name and loads overrides in priority order:
-  1. Env vars (`TU_KGSL_PWR_HINT`, `KAOS_FORCE_CB`, `KAOS_ICACHE_MISS`, `KAOS_DISK_CACHE`, `KAOS_CACHED_COHERENT`, `KAOS_RESTRICT_SG64`, `KAOS_DEVICE_LOCAL_ONLY`, `KAOS_AUTOTUNE`, `MESA_SHADER_CACHE_DISABLE`)
+  1. Env vars (`TU_KGSL_PWR_HINT`, `KAOS_FORCE_CB`, `KAOS_ICACHE_MISS`, `KAOS_DISK_CACHE`, `KAOS_CACHED_COHERENT`, `KAOS_RESTRICT_SG64`, `KAOS_DEVICE_LOCAL_ONLY`, `KAOS_NO_CONS_LRZ`, `KAOS_NO_CONS_FDM`, `KAOS_AUTOTUNE`, `MESA_SHADER_CACHE_DISABLE`)
   2. `<carrier_lib_dir>/kaosgfx_tuning.conf` via `dladdr()` (Root Mode — zero SELinux denials; managed per-app by KaosGFX)
   3. `/sdcard/Android/data/<pkg>/files/kaosgfx/kaosgfx_tuning.conf` & `kaosgfx_driver_config.json` (Shizuku/Patch Mode)
   4. Built-in profiles (`com.primatelabs.parkdale`: `pwr_hint=1, disk_cache=1`; `com.futuremark.dmandroid.application`: `force_cb=1, icache_miss=1, disk_cache=1`)

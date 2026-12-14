@@ -79,4 +79,31 @@ Empirical comparison of Stock Qualcomm (`0762.36`) vs `kaos-customgpu-iq12` load
   - Observed iQOO thermal daemon caps GPU clock `770 MHz → 680 MHz` (`-11.7%`) once battery temp exceeds `36 °C` (`1321` @ `33.9 °C` vs `1198` @ `35.6–36.3 °C` with `cb=1, icache=1` vs `1196` @ `36.8–37.4 °C` with `cb=0, icache=0`); therefore 3DMark built-in profile sets `pwr_hint=0` (avoiding init-phase pre-heating), `force_cb=1`, `icache_miss=1`, `disk_cache=1`.
 - **All 3 Targets Rebuilt & Verified**: `./iq12/build.sh` and `./build_all.sh f7 x60` produced `dist/kaos-customgpu-{iq12,f7,x60}.zip` cleanly with verified `DT_NEEDED`, `kaosgfx_tuning.conf`, `TU_KGSL_PWR_HINT`, and KGSL IB chunking symbols.
 
+---
+
+## High-ROI Compiler, Cache, SELinux & `ir3` Forensics Pass (2026-12-14)
+
+### 1. Compiler & Build Optimizations (`iq12/build.sh`, `f7/build.sh`, `x60/build.sh`)
+- Enabled `-O3`, `-Db_ndebug=true` (strips hot-loop `assert()`), Clang ThinLTO (`-Db_lto=true -Db_lto_mode=thin -Dallow-broken-lto=true`), and hardware-verified per-SoC ISA tuning inside Meson cross-file `[built-in options]`:
+  - `iq12` & `f7`: `-march=armv8.6-a+fp16+dotprod+rcpc+i8mm+bf16 -mtune=cortex-x4` (Note: `/proc/cpuinfo` on SM8650 confirmed Qualcomm disables SVE/SVE2 in silicon — `-march=armv9-a` triggered `SIGILL` due to SVE emission, whereas `armv8.6-a+...` matches 100% of live CPU features across Cortex-A520/A720/X4).
+  - `x60`: `-march=armv8.2-a+fp16+dotprod+rcpc -mtune=cortex-a77`.
+- **Measured CPU-Side Speedup (`vk_bench_verify --iters 300 --comp-loops 512` at identical `903 MHz` on iQOO 12)**:
+  - **Gfx (1200 passes)**: `162.91 ms` (`7366.1 pass/s`) → **`116.34 ms` (`10314.4 pass/s`, +40.0%)** (`avg_submit_ms 0.543 → 0.388 ms`).
+  - **Compute (FMA)**: `99.38 ms` (`648.29 GFLOPS`) → **`82.66 ms` (`779.39 GFLOPS`, +20.2%)**.
+  - **`particle_bench2` (`wg=1024`)**: `0.164 ms/iter` → **`0.113 ms/iter` (+45%)**.
+
+### 2. Runtime Tuning, Compact DB Cache, Lazy `pwr_hint` & Zero SELinux Property Spam (`patches/kaos/apply_kaos_perf.py`)
+- **`os_misc.c`**: Skipped `"vendor."` Android sysprop prefix for untrusted apps (`getuid() >= 10000`); verified live on 3DMark: **`0`** `Access denied finding property "vendor.mesa.*"` warnings.
+- **`disk_cache.c` & `mesa_cache_db_multipart.c`**: Switched Android default shader cache to compact LRU-evicted `DISK_CACHE_DATABASE` with 8 parts (`mesa_shader_cache_db/part0..part7` + `index`), verified created cleanly under `/data/user/0/com.futuremark.dmandroid.application/cache/mesa_shader_cache_db/`.
+- **`tu_queue.h` & `tu_knl_kgsl.cc`**: Deferred `IOCTL_KGSL_SETPROPERTY(KGSL_PROP_PWR_CONSTRAINT, KGSL_CONSTRAINT_PWR_MAX)` from `kgsl_context_create()` to first non-empty GPU submit (`queue->kgsl_pwr_applied_ctx != queue->msm_queue_id`) so enumeration/shader-compile-only contexts never pre-heat the SoC.
+- **`kaos_tuning.{h,c}` & `tu_device.cc`**: Added `no_cons_lrz` (`disable_conservative_lrz`), `no_cons_fdm` (`disable_conservative_fdm_binning`), and JSON `"autotuneAlgo"` parsing.
+
+### 3. `particle.spv` `ir3` Disassembly Findings (`IR3_SHADER_DEBUG=disasm`)
+- Captured full `ir3` assembly for Geekbench 7 `particle.spv` (`187 instr, 69 nops, 118 non-nops, 6 full regs, 0 half, 0 spills, 16 max_waves, double_threadsize=1`).
+- Confirmed zero register spilling and full 16-wave occupancy; the remaining gap vs Qualcomm `libllvm-qgl` on `Particle Physics` stems from `ir3` not unrolling/software-pipelining dynamic-trip-count `while (j < num_particles)` loops (leaving 19 NOP cycles + immediate `(sy)` stall after every single `isam.v` inside the 20-instruction inner loop).
+
+### 4. All 3 Targets Rebuilt & Verified
+- Rebuilt `dist/kaos-customgpu-iq12.zip` (`3.0M`), `dist/kaos-customgpu-f7.zip` (`3.0M`), and `dist/kaos-customgpu-x60.zip` (`2.9M`) cleanly with verified `DT_NEEDED` and zero errors.
+
+
 
