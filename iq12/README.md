@@ -17,8 +17,11 @@ Forked from [StevenMXZ/Adreno-Tools-Drivers](https://github.com/StevenMXZ/Adreno
    - Extends `StevenMXZ`'s `add_ubwc_swapchain_usage.py` gating so `Adreno 750` advertises `0x10000300` (`GRALLOC_USAGE_PRIVATE_ALLOC_UBWC`) to SurfaceFlinger/ANGLE swapchains and preserves UBWC/tiling on `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` targets.
 4. **Android 16 Deferred Swapchain Binding & Sync Fixes**
    - Mesa 27.0 `main` carries `tu_android_get_wsi_memory()` (`tu_BindImageMemory2` with `VkNativeBufferANDROID`) and MR 44838 (`kgsl_syncobj_merge`), eliminating `AcquireNextImageKHR -> tu_BindImageMemory2` `SIGSEGV` crashes under ANGLE/HWUI.
-5. **KGSL Context Recovery for Gen 7 (`A750`) & Opt-In `TU_KGSL_PWR_HINT=1`**
-   - Extends KGSL context recovery to `fd_dev_gen == 7`, and provides opt-in `TU_KGSL_PWR_HINT=1` (`KGSL_CONTEXT_PWR_CONSTRAINT` in `IOCTL_KGSL_DRAWCTXT_CREATE` + `KGSL_CONSTRAINT_PWR_MAX` via `IOCTL_KGSL_SETPROPERTY`) to lock KGSL OPP up to **903 MHz** for compute/rendering workloads without hurting idle thermals when disabled.
+5. **KGSL Context Recovery for Gen 7 (`A750`) & Shared Performance Stack ([`../patches/kaos/apply_kaos_perf.py`](../patches/kaos/apply_kaos_perf.py))**
+   - Extends KGSL context recovery to `fd_dev_gen == 7`.
+   - **KGSL Large-Submit IB Chunking (`tu_knl_kgsl.cc`)**: Automatically chunks `IOCTL_KGSL_GPU_COMMAND` batches `> 1024` IBs into sequential in-order submissions on the same KGSL context, preventing `msm_kgsl.ko`'s `KGSL_MAX_NUMIBS = 2000` (`0x7d0`) `-EINVAL` → `VK_ERROR_DEVICE_LOST` abort (fixing Geekbench 7 **Fluid Simulation** `0 → 8328`).
+   - **Auto Android On-Disk Shader Cache (`disk_cache_os.c`)**: Persists Turnip shader pipelines into `/data/user/<user_id>/<pkg>/cache/mesa_shader_cache/` for normal Android app UIDs (`>= 10000`).
+   - **SELinux-Safe Runtime Tuning (`kaos_tuning.c`)**: Reads `env` → `<carrier>/lib/arm64/kaosgfx_tuning.conf` (via `dladdr()`) → `/sdcard/Android/data/<pkg>/files/kaosgfx/` → built-in profiles (`TU_KGSL_PWR_HINT` up to `903 MHz`, concurrent binning, icache miss, disk cache, cached-coherent, subgroup 64, device-local-only).
 
 ## Empirical A/B Verification (`../tools/vk_bench_verify.c`)
 
@@ -30,6 +33,10 @@ Measured live on iQOO 12 (`SM8650`, `Android 16`, `--iters 300 --comp-loops 512`
 | `Turnip_v26.0.0_R3_CB_Perf_Fix` | `1.4.330` | `0x300` (No UBWC) | **FAIL** (`-1000072003`) | `488.24 ms` (`2457.8/s`, `231 MHz`) | `193.99 GFLOPS` (`231 MHz`) | `10` |
 | `kaos-customgpu-iq12` (Default) | `1.4.370` | `0x10000300` | PASS | `486.22 ms` (`2468.0/s`, `231 MHz`) | `199.46 GFLOPS` (`231 MHz`) | `0` |
 | **`kaos-customgpu-iq12` (`TU_KGSL_PWR_HINT=1`)** | **`1.4.370`** | **`0x10000300`** | **PASS** | **`162.91 ms` (`7366.1/s`, `903 MHz`)** | **`648.29 GFLOPS` (`903 MHz`)** | **`0`** |
+
+### Real-World Benchmark Verification (Root Mode via KaosGFX)
+- **Geekbench 7.1.0 Vulkan (`com.primatelabs.parkdale`)**: Overall score jumped from **`1970` → `4251` (+115.8% / 2.16×)** (warm 680 MHz; Stock cool 770 MHz: `4916`), with **Fluid Simulation** fixed from `0 (valid=0)` → **`8328 (valid=1, SSIM ≥ 0.94 PASS)`**, **Video Filter** `11522 → 12744`, and warm-cache optimize times cut up to **60×** (`Background Blur 5.19 s → 0.10 s`, `Face Tracking 1.48 s → 0.02 s`).
+- **3DMark Steel Nomad Light (`com.futuremark.dmandroid.application`)**: Auto on-disk shader cache (`5.6 MB`) cut warm `INITIALIZATION_COMPLETED` from **`21.64 s` → `17.38 s` (-20%)** with zero SELinux denials.
 
 ## Build & Installation
 
@@ -47,10 +54,10 @@ Output package: `dist/kaos-customgpu-iq12.zip` (`Vulkan 1.4.370`, `DT_NEEDED`: `
 adb push dist/kaos-customgpu-iq12.zip /sdcard/Download/KaosGFX/kaos-customgpu-iq12.zip
 ```
 
-Select `kaos-customgpu-iq12` inside KaosGFX (Root Mode works with both ANGLE OFF and ANGLE ON).
+Select `kaos-customgpu-iq12` inside KaosGFX (Root Mode works with both ANGLE OFF and ANGLE ON; per-app performance toggles write directly to `<carrier>/lib/arm64/kaosgfx_tuning.conf`).
 
 ## Subdirectory Structure
 
 - [`build.sh`](build.sh) — macOS & Linux NDK r29 cross-build script
-- [`patches/`](patches) — Direct QTI Gralloc 4 backend (`u_gralloc_qtigralloc.c`) & iQOO 12 kernel/UBWC patches (`apply_iqoo12_patches.py`)
+- [`patches/`](patches) — Direct QTI Gralloc 4 backend (`u_gralloc_qtigralloc.c`) & iQOO 12 kernel/UBWC patches (`apply_iqoo12_patches.py`); shared runtime tuning & KGSL IB chunking in [`../patches/kaos/apply_kaos_perf.py`](../patches/kaos/apply_kaos_perf.py)
 - [`AILog.md`](AILog.md) — Full hardware calibration, kernel disassembly, and verification log

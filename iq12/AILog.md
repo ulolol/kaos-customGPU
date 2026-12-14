@@ -70,3 +70,20 @@
   - **`Turnip_v26.0.0_R3_CB_Perf_Fix` (`--icd`)**: Gfx `488.24 ms` (`2457.8/s` @ `231 MHz`), Comp `332.10 ms` (`193.99 GFLOPS` @ `231 MHz`), `YUV420_NV12` **FAIL** (`-1000072003`), `AHB_ERR_COUNT=10`.
   - **`kaos-customgpu-iq12` Default (`--icd`)**: Gfx `486.22 ms` (`2468.0/s` @ `231 MHz`), Comp `322.99 ms` (`199.46 GFLOPS` @ `231 MHz`), `YUV420_NV12` **PASS**, `AHB_ERR_COUNT=0`.
   - **`kaos-customgpu-iq12` `TU_KGSL_PWR_HINT=1` (`--icd`)**: Gfx **`162.91 ms` (`7366.1/s` @ `903 MHz`)**, Comp **`99.38 ms` (`648.29 GFLOPS` @ `903 MHz`)**, `YUV420_NV12` **PASS**, `AHB_ERR_COUNT=0`, `logcat`: `kaos-customgpu-iq12: TU_KGSL_PWR_HINT enabled for ctx 18`.
+
+---
+
+## 2026-12-14: Phase 5 — Shared `kaos_tuning` Perf Stack, KGSL IB Chunking & Benchmark Forensics
+
+### Findings & Fixes
+1. **Shared `patches/kaos/apply_kaos_perf.py` Migration**:
+   - Deduplicated `TU_KGSL_PWR_HINT` from `iq12/patches/apply_iqoo12_patches.py` into shared `../patches/kaos/apply_kaos_perf.py --target iq12`, adding `src/util/kaos_tuning.{c,h}` (SELinux-safe `<carrier>/lib/arm64/kaosgfx_tuning.conf` via `dladdr()` + Shizuku sdcard fallback + env vars + built-in profiles), auto Android on-disk shader cache (`/data/user/<user_id>/<pkg>/cache/mesa_shader_cache/`), and runtime `drirc` overrides.
+2. **Geekbench 7 `Fluid Simulation = 0` Root Cause (`KGSL_MAX_NUMIBS = 2000`)**:
+   - Live Geekbench internal logging (`libgeekbench.so + 0x8361ab0` log level `2 → 0`) captured `vkQueueSubmit(queue_, 1, &submit_info, VK_NULL_HANDLE) returned -4` (`VK_ERROR_DEVICE_LOST`) 27 ms after `Fluid Simulation` optimization completed.
+   - Disassembly of `msm_kgsl.ko::kgsl_ioctl_gpu_command` (`0x89250`) confirmed the kernel rejects `req.numcmds > 2000` (`0x7d0`) with `-EINVAL`.
+   - Added automatic `max_kgsl_cmds = 1024` chunking in `tu_knl_kgsl.cc::kgsl_queue_submit()` (wait sync on first chunk, profiling + final timestamp on last chunk).
+3. **A/B Tuning Telemetry & Verification**:
+   - **Geekbench 7 (`com.primatelabs.parkdale`)**: Proved `cached_coherent=1` + `restrict_sg64=1` regressed compute (`1970 → 1847`) by routing `DEVICE_LOCAL` allocations through CPU-snooped IO-coherent memory and halving wave size `128 → 64`. With `pwr_hint=1, disk_cache=1` + KGSL IB chunking (Doc 6, warm 680 MHz): overall Vulkan score jumped **`1970 → 4251` (+115.8%)**, **Fluid Simulation** went **`0 → 8328`** (`valid=1`, `0.815 s/iter`, SSIM ≥ 0.94 pass), **Video Filter** `11522 → 12744`, and warm-cache optimize times dropped up to 60× (`Background Blur 5.19 s → 0.10 s`, `Face Tracking 1.48 s → 0.02 s`).
+   - **3DMark Steel Nomad Light (`com.futuremark.dmandroid.application`)**: Verified `5.6 MB` auto `mesa_shader_cache` (zero SELinux denials), cutting warm init from **`21.64 s → 17.38 s` (-20%)**; observed iQOO thermal daemon capping GPU clock `770 → 680 MHz` above `36 °C` battery temp, setting built-in 3DMark profile to `force_cb=1, icache_miss=1, disk_cache=1, pwr_hint=0`.
+   - Rebuilt `dist/kaos-customgpu-iq12.zip` (`2.5M`), staged into `/sdcard/Download/KaosGFX/kaos-customgpu-iq12.zip` and active wellbeing carrier on `10BDC11TCR0004P`, and cleaned temporary `/data/local/tmp/*` scratch binaries.
+
