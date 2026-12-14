@@ -39,5 +39,44 @@ Empirical comparison of Stock Qualcomm (`0762.36`) vs `kaos-customgpu-iq12` load
 2. **`tu_allow_concurrent_binning=false` by default (`src/freedreno/vulkan/tu_drirc_gen.py`)**: Concurrent binning (BV/BR parallel binning+rendering) is disabled by default on `A7XX+` because upstream Turnip tuned it conservatively for desktop translations, whereas Stock Qualcomm `vulkan.adreno.so` enables Concurrent Binning + HwVizBinning + `libadreno_app_profiles.so` heuristics on 3DMark.
 3. **Android Disk Shader Cache disabled by default (`src/util/disk_cache_os.c`)**: Under `DETECT_OS_ANDROID`, `disk_cache_enabled()` defaults `disable_by_default = true` unless `mesa.shader.cache.disable=false` + writable `mesa.shader.cache.dir` are set, whereas Stock caches compiled pipelines and shaders on disk.
 4. **`IOCOHERENT` stripped on KGSL & `WRITECOMBINE` host-coherent fallback (`tu_knl_kgsl.cc` / `tu_device.cc`)**: Because KGSL clears `KGSL_MEMFLAGS_IOCOHERENT` (`has_cached_coherent_memory = false`) and `!DETECT_ARCH_ARM` disables non-coherent cached types on AArch64 (`has_cached_non_coherent_memory = false`), Turnip exposes only one uncached `WRITECOMBINE` memory type (`VK_MEMORY_PROPERTY_DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`), hurting CPU/GPU ping-pong readbacks vs Stock's cached/GSL paths.
-5. **Compiler & Extension Differences (`ir3` vs `libllvm-qgl` / `VK_KHR_cooperative_matrix`)**: Mesa `ir3` differs in register pressure, shared-memory scheduling, and LPAC/wave tuning compared to Qualcomm's proprietary `libllvm-qgl`/`libllvm-glnext` compiler (visible in `Particle Physics` `0.33×` and `Horizon/Photo/Video/RAW` `~0.80×`), and Geekbench checks `VK_KHR_cooperative_matrix` / feature gates where `Fluid Simulation` skipped (`units=0`).
+5. **Compiler & Extension Differences (`ir3` vs `libllvm-qgl` / `VK_KHR_cooperative_matrix`)**: Mesa `ir3` differs in register pressure, shared-memory scheduling, and LPAC/wave tuning compared to Qualcomm's proprietary `libllvm-qgl`/`libllvm-glnext` compiler (visible in `Particle Physics` `0.33×` and `Horizon/Photo/Video/RAW` `~0.80×`).
+
+---
+
+## Deep Forensics, Shared Perf Layer & KGSL IB Chunking Fix (2026-12-14)
+
+### 1. Closed-Source Qualcomm Plug-In Audit
+- Inspected `/vendor/lib64/libadreno_app_profiles.so` and `/data/vendor/gaming/` (QSPM `vendor.qti.qspmhal-V1-ndk.so`): **zero** profiles exist for 3DMark (`com.futuremark.dmandroid.application`) or Geekbench 7 (`com.primatelabs.parkdale`), so direct `KGSL_CONTEXT_PWR_CONSTRAINT` + `KGSL_CONSTRAINT_PWR_MAX` strictly outperforms QSPM injection.
+- `libllvm-qgl.so` exposes a private `QGLC_*` ABI tightly coupled to `vulkan.adreno.so` and cannot be swapped into Mesa `ir3`.
+- Native Adreno GLES companion closure (31 libs) is already wired into `KaosGFX` Root Mode.
+
+### 2. Root Cause of Geekbench 7 `Fluid Simulation = 0` (`VK_ERROR_DEVICE_LOST`)
+- Enabled Geekbench 7's internal Android logger live on iQOO 12 (`libgeekbench.so + 0x8361ab0` log level `2 → 0`) and captured the exact failure 27 ms after `Fluid Simulation` optimization completed:
+  `[ERROR:gpu_workload.cpp(195)] vkQueueSubmit(queue_, 1, &submit_info, VK_NULL_HANDLE) returned -4` (`VK_ERROR_DEVICE_LOST`).
+- Disassembled `kgsl_ioctl_gpu_command` in both iQOO 12 (`SM8650`) and Poco F7 (`SM8735`) `msm_kgsl.ko`:
+  `ldr w8, [x2, #0x14]; cmp w8, #0x7d0; b.hi return_einval` — the KGSL kernel hard-caps `req.numcmds` at **`2000` (`0x7d0`, `KGSL_MAX_NUMIBS`)** and returns `-EINVAL` (`-22`) immediately with zero GPU fault!
+- `Fluid Simulation` (`FS.update`) submits `>2000` IB1 command buffers in a single `vkQueueSubmit`. Upstream Mesa `tu_knl_kgsl.cc` passed the full `submit->commands` array in one `IOCTL_KGSL_GPU_COMMAND`, triggering `-EINVAL` → `vk_device_set_lost()`.
+- **Fix (`patches/kaos/apply_kaos_perf.py`)**: Chunk `IOCTL_KGSL_GPU_COMMAND` batches > `1024` IBs into sequential in-order submits on the same `queue->msm_queue_id` (wait sync on first chunk, profiling + final timestamp on last chunk). Submits `<= 1024` IBs remain on the zero-overhead single-ioctl path.
+
+### 3. Shared `patches/kaos/apply_kaos_perf.py` Stack (Wired into `iq12`, `f7`, `x60`)
+- Added `src/util/kaos_tuning.{c,h}` in `src/util/meson.build` with SELinux-safe config lookup (`env` → `<carrier>/lib/arm64/kaosgfx_tuning.conf` via `dladdr()` → `/sdcard/Android/data/<pkg>/files/kaosgfx/` → built-in profiles).
+- Auto-enabled Android on-disk shader cache in `src/util/disk_cache_os.c` (`/data/user/<user_id>/<pkg>/cache/mesa_shader_cache/`, gated to app UIDs `>= 10000`).
+- Wired `kaos_tuning_get()->pwr_hint` into `kgsl_context_create()` and `drirc` overrides (`allow_concurrent_binning`, `independent_icache_miss`, `override_uncached_as_cache_coherent`, `restrict_subgroup_size_64`, `expose_device_local_only_memory_type`, `autotune_algo`) into `tu_init_dri_options()`.
+- Deduplicated the per-device `TU_KGSL_PWR_HINT` hunks from `iq12/patches/apply_iqoo12_patches.py`, `f7/patches/apply_f7_patches.py`, and `x60/patches/apply_x60_patches.py`.
+
+### 4. Empirical A/B Benchmark Verification on iQOO 12 (`10BDC11TCR0004P`)
+- **Geekbench 7 A/B Tuning Discovery**:
+  - Enabling `cached_coherent=1` (`override_uncached_as_cache_coherent`) + `restrict_sg64=1` (`restrict_subgroup_size_64`) **regressed** compute scores (`1970 → 1847`: Path Tracer `9610 → 8290`, Photo Filter `11935 → 9950`, Particle Physics `5679 → 4976`) because `override_uncached_as_cache_coherent` forces all `DEVICE_LOCAL` allocations through CPU-cache-snooped IO-coherent memory and `restrict_subgroup_size_64` forces `IR3_SINGLE_ONLY` (halving Adreno 750 wave size from 128 → 64). Built-in profile updated to `pwr_hint=1, disk_cache=1` only.
+  - Live `particle` optimizer trace confirmed every workgroup size `32..512` runs in `~0.040 s` (`1.13 ms/iter` vs Stock `0.36 ms/iter`), confirming the remaining `Particle Physics` gap is `ir3` vs `libllvm-qgl` shader codegen.
+- **Geekbench 7 After KGSL IB Chunking Fix (Doc 6, warm at 680 MHz)**:
+  - **Overall Vulkan Score**: **`1970` → `4251` (+115.8% / 2.16×)** (Stock cool 770 MHz: `4916`; Doc 6 warm 680 MHz scales to ~4750 at 770 MHz).
+  - **`Fluid Simulation`**: **`0 (valid=0)` → `8328 (valid=1, 0.815 s/iter, SSIM >= 0.94 PASSED)`** (Stock: `9443` at 770 MHz).
+  - **`Video Filter`**: **`11522` → `12744` (+10.6%)**.
+  - **Warm-Cache Optimize Speedup**: `Background Blur` `5.19 s → 0.10 s`, `Face Tracking` `1.48 s → 0.02 s`, `Super Resolution` `2.55 s → 0.18 s`.
+- **3DMark Steel Nomad Light (Auto On-Disk Shader Cache + Thermal Analysis)**:
+  - Confirmed `/data/user/0/com.futuremark.dmandroid.application/cache/mesa_shader_cache/` auto-created (`5.6 MB`) with zero SELinux denials.
+  - Warm shader cache cut `INITIALIZATION_COMPLETED` from **`21.64 s` → `17.38 s` (-20%)** (`-35%` vs cold cache write `26.80 s`).
+  - Observed iQOO thermal daemon caps GPU clock `770 MHz → 680 MHz` (`-11.7%`) once battery temp exceeds `36 °C` (`1321` @ `33.9 °C` vs `1198` @ `35.6–36.3 °C` with `cb=1, icache=1` vs `1196` @ `36.8–37.4 °C` with `cb=0, icache=0`); therefore 3DMark built-in profile sets `pwr_hint=0` (avoiding init-phase pre-heating), `force_cb=1`, `icache_miss=1`, `disk_cache=1`.
+- **All 3 Targets Rebuilt & Verified**: `./iq12/build.sh` and `./build_all.sh f7 x60` produced `dist/kaos-customgpu-{iq12,f7,x60}.zip` cleanly with verified `DT_NEEDED`, `kaosgfx_tuning.conf`, `TU_KGSL_PWR_HINT`, and KGSL IB chunking symbols.
+
 

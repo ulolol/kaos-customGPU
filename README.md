@@ -60,7 +60,15 @@ All packages are written to `dist/`:
 
 Deploy any package to `/sdcard/Download/KaosGFX/` on the target device and select it in KaosGFX (`GpuSupportParser` automatically matches `kaos-customgpu-iq12` → Adreno 750, `kaos-customgpu-f7` → Adreno 825, `kaos-customgpu-x60` → Adreno 650).
 
-Set `TU_KGSL_PWR_HINT=1` in the driver environment for max-power clock pinning (`KGSL_CONTEXT_PWR_CONSTRAINT` + `KGSL_CONSTRAINT_PWR_MAX`).
+### Runtime Performance & Compatibility Stack (`patches/kaos/apply_kaos_perf.py`)
+All three targets share an SELinux-safe runtime tuning and compatibility layer:
+- **KGSL Large-Submit IB Chunking (`tu_knl_kgsl.cc`)**: Automatically chunks `IOCTL_KGSL_GPU_COMMAND` batches exceeding `1024` IBs into sequential in-order submissions on the same KGSL context, preventing kernel `KGSL_MAX_NUMIBS` (`2000` / `0x7d0`) `-EINVAL` → `VK_ERROR_DEVICE_LOST` failures (fixing Geekbench 7 **Fluid Simulation** `0` → **`8328`**, lifting total Vulkan score from **`1970`** → **`4251` (+115.8%)** on iQOO 12).
+- **Auto Android On-Disk Shader Cache (`disk_cache_os.c`)**: Automatically enables Mesa's on-disk shader cache in each app's sandboxed `/data/user/<user_id>/<pkg>/cache/mesa_shader_cache/` (for normal app UIDs `>= 10000`), cutting 3DMark Steel Nomad Light warm initialization from **`21.64 s` → `17.38 s` (-20%)** and Geekbench 7 warm workload optimization by up to **60×**.
+- **SELinux-Safe Per-App Tuning (`kaos_tuning.c`)**: Resolves `/proc/self/cmdline` package name and loads overrides in priority order:
+  1. Env vars (`TU_KGSL_PWR_HINT`, `KAOS_FORCE_CB`, `KAOS_ICACHE_MISS`, `KAOS_DISK_CACHE`, `KAOS_CACHED_COHERENT`, `KAOS_RESTRICT_SG64`, `KAOS_DEVICE_LOCAL_ONLY`, `KAOS_AUTOTUNE`, `MESA_SHADER_CACHE_DISABLE`)
+  2. `<carrier_lib_dir>/kaosgfx_tuning.conf` via `dladdr()` (Root Mode — zero SELinux denials; managed per-app by KaosGFX)
+  3. `/sdcard/Android/data/<pkg>/files/kaosgfx/kaosgfx_tuning.conf` & `kaosgfx_driver_config.json` (Shizuku/Patch Mode)
+  4. Built-in profiles (`com.primatelabs.parkdale`: `pwr_hint=1, disk_cache=1`; `com.futuremark.dmandroid.application`: `force_cb=1, icache_miss=1, disk_cache=1`)
 
 ---
 
@@ -82,13 +90,13 @@ kaos-customgpu/
 │   ├── build.sh                     # Poco F7 (Adreno 825 / SDK 36) NDK r29 build script
 │   ├── README.md
 │   ├── AILog.md
-│   └── patches/                     # QtiMapper5 SP-HAL, YUV/NV21, TU_KGSL_PWR_HINT & NDK r29
+│   └── patches/                     # QtiMapper5 SP-HAL, YUV/NV21 & NDK r29
 ├── x60/
 │   ├── build.sh                     # Vivo X60 (Adreno 650 / SDK 34) NDK r29 build script
 │   ├── README.md
 │   ├── AILog.md
 │   └── patches/                     # SM8250 QTI Gralloc 4 (23-int + NV21) & A6xx UBWC
-├── patches/                         # Shared upstream Adreno-Tools-Drivers patches (a6xx/a7xx/a8xx/android/common)
+├── patches/                         # Shared upstream patches (a6xx/a7xx/a8xx/android/common) + kaos/apply_kaos_perf.py
 └── tools/
     ├── msm_kgsl.h                   # KGSL IOCTL definitions
     ├── kgsl_ahb_probe.c             # Live /dev/kgsl-3d0 & AHardwareBuffer layout probe
